@@ -1,0 +1,271 @@
+diff --git a/app/src/debug/res/values/strings.xml b/app/src/debug/res/values/strings.xml
+index 03ed57b..6646998 100644
+--- a/app/src/debug/res/values/strings.xml
++++ b/app/src/debug/res/values/strings.xml
+@@ -1,3 +1,3 @@
+ <resources>
+-    <string name="app_name" translatable="false">Beacon Simulator Community Debug</string>
++    <string name="app_name" translatable="false">Beacon Simulator Community</string>
+ </resources>
+diff --git a/app/src/main/java/net/alea/beaconsimulator/bluetooth/BeaconSimulatorService.java b/app/src/main/java/net/alea/beaconsimulator/bluetooth/BeaconSimulatorService.java
+index 4ade2fa..adecfe5 100644
+--- a/app/src/main/java/net/alea/beaconsimulator/bluetooth/BeaconSimulatorService.java
++++ b/app/src/main/java/net/alea/beaconsimulator/bluetooth/BeaconSimulatorService.java
+@@ -51,6 +51,10 @@ import android.bluetooth.BluetoothManager;
+ import android.bluetooth.le.AdvertiseCallback;
+ import android.bluetooth.le.AdvertiseData;
+ import android.bluetooth.le.AdvertiseSettings;
++import android.bluetooth.le.AdvertisingSet;
++import android.bluetooth.le.AdvertisingSetCallback;
++import android.bluetooth.le.AdvertisingSetParameters;
++import android.annotation.TargetApi;
+ import android.bluetooth.le.BluetoothLeAdvertiser;
+ import android.content.BroadcastReceiver;
+ import android.content.Context;
+@@ -114,6 +118,7 @@ public class BeaconSimulatorService extends Service {
+     private BluetoothAdapter mBtAdapter;
+     private BluetoothLeAdvertiser mBtAdvertiser;
+     private Map<UUID, AdvertiseCallback> mAdvertiseCallbacks;
++    private Map<UUID, Object> mAdvertisingSetCallbacks; // AdvertisingSetCallback, Android 8+ slow modes
+     private Map<UUID, Long> mAdvertiseStartTimestamp;
+     private Map<UUID, PendingIntent> mScheduledPendingIntents;
+     private BeaconStore mBeaconStore;
+@@ -157,6 +162,7 @@ public class BeaconSimulatorService extends Service {
+         mAlarmManager = (AlarmManager)getSystemService(ALARM_SERVICE);
+         mBtAdapter = ((BluetoothManager)getSystemService(BLUETOOTH_SERVICE)).getAdapter();
+         mAdvertiseCallbacks = new TreeMap<>();
++        mAdvertisingSetCallbacks = new HashMap<>();
+         mAdvertiseStartTimestamp = new HashMap<>();
+         mScheduledPendingIntents = new HashMap<>();
+         mBeaconStore = ((App)getApplication()).getBeaconStore();
+@@ -268,6 +274,7 @@ public class BeaconSimulatorService extends Service {
+             EventBus.getDefault().post(new BroadcastChangedEvent(id, false, mAdvertiseCallbacks.size()));
+             return;
+         }
++        final boolean customInterval = model.getSettings().usesCustomInterval();
+         final AdvertiseSettings settings = model.getSettings().generateADSettings();
+         final ExtendedAdvertiseData exAdvertiseData =  model.generateADData();
+         final AdvertiseData advertiseData = exAdvertiseData.getAdvertiseData();
+@@ -277,11 +284,48 @@ public class BeaconSimulatorService extends Service {
+             if (localName != null) {
+                 mBtAdapter.setName(localName);
+             }
+-            mBtAdvertiser.startAdvertising(settings, advertiseData, new MyAdvertiseCallback(serviceStartId, id, isRestart));
++            doStartAdvertising(model, customInterval, settings, advertiseData, new MyAdvertiseCallback(serviceStartId, id, isRestart));
+             mBtAdapter.setName(backupName);
+         }
+         else {
+-            mBtAdvertiser.startAdvertising(settings, advertiseData, new MyAdvertiseCallback(serviceStartId, id, isRestart));
++            doStartAdvertising(model, customInterval, settings, advertiseData, new MyAdvertiseCallback(serviceStartId, id, isRestart));
++        }
++    }
++
++    private void doStartAdvertising(BeaconModel model, boolean customInterval, AdvertiseSettings settings,
++                                    AdvertiseData advertiseData, MyAdvertiseCallback callback) {
++        if (customInterval && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            startAdvertisingSet(model, advertiseData, callback);
++        }
++        else {
++            mBtAdvertiser.startAdvertising(settings, advertiseData, callback);
++        }
++    }
++
++    @TargetApi(Build.VERSION_CODES.O)
++    private void startAdvertisingSet(BeaconModel model, AdvertiseData advertiseData, MyAdvertiseCallback callback) {
++        final AdvertisingSetParameters parameters = model.getSettings().generateAdvertisingSetParameters();
++        final MyAdvertisingSetCallback setCallback = new MyAdvertisingSetCallback(callback);
++        sLogger.info("Starting advertising set with interval {} ms", model.getSettings().getCustomIntervalMs());
++        mBtAdvertiser.startAdvertisingSet(parameters, advertiseData, null, null, null, setCallback);
++    }
++
++    @TargetApi(Build.VERSION_CODES.O)
++    private class MyAdvertisingSetCallback extends AdvertisingSetCallback {
++        private final MyAdvertiseCallback _callback;
++        MyAdvertisingSetCallback(MyAdvertiseCallback callback) {
++            _callback = callback;
++        }
++        @Override
++        public void onAdvertisingSetStarted(AdvertisingSet advertisingSet, int txPower, int status) {
++            if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
++                mAdvertisingSetCallbacks.put(_callback.getId(), this);
++                _callback.onStartSuccess(null);
++            }
++            else {
++                // Status codes have the same values as AdvertiseCallback error codes
++                _callback.onStartFailure(status);
++            }
+         }
+     }
+ 
+@@ -291,8 +335,14 @@ public class BeaconSimulatorService extends Service {
+         final AdvertiseCallback adCallback = mAdvertiseCallbacks.get(id);
+         if (adCallback != null) {
+             try {
++                final Object setCallback = mAdvertisingSetCallbacks.remove(id);
+                 if (mBtAdvertiser != null) {
+-                    mBtAdvertiser.stopAdvertising(adCallback);
++                    if (setCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                        mBtAdvertiser.stopAdvertisingSet((AdvertisingSetCallback) setCallback);
++                    }
++                    else {
++                        mBtAdvertiser.stopAdvertising(adCallback);
++                    }
+                 }
+                 else {
+                     sLogger.warn("Not able to stop broadcast; mBtAdvertiser is null");
+@@ -339,6 +389,7 @@ public class BeaconSimulatorService extends Service {
+             stopBroadcast(serviceId, id, false, ignoreServiceId);
+         }
+         mAdvertiseCallbacks.clear();
++        mAdvertisingSetCallbacks.clear();
+         mAdvertiseStartTimestamp.clear();
+     }
+ 
+@@ -436,6 +487,9 @@ public class BeaconSimulatorService extends Service {
+             _serviceStartId = serviceStartId;
+             _isRestart = isRestart;
+         }
++        UUID getId() {
++            return _id;
++        }
+         public void onStartSuccess(AdvertiseSettings settingsInEffect) {
+             mAdvertiseCallbacks.put(_id, this);
+             if (! _isRestart) {
+diff --git a/app/src/main/java/net/alea/beaconsimulator/bluetooth/model/AdvertiseMode.java b/app/src/main/java/net/alea/beaconsimulator/bluetooth/model/AdvertiseMode.java
+index 071d32c..9d1fce9 100644
+--- a/app/src/main/java/net/alea/beaconsimulator/bluetooth/model/AdvertiseMode.java
++++ b/app/src/main/java/net/alea/beaconsimulator/bluetooth/model/AdvertiseMode.java
+@@ -44,5 +44,7 @@ package net.alea.beaconsimulator.bluetooth.model;
+ public enum AdvertiseMode {
+ 
+     lowPower, balanced, lowLatency,
++    // Slower modes, Android 8.0+ only (AdvertisingSet API). Appended to keep ordinals stable.
++    every2s, every5s, every10s,
+ 
+ }
+diff --git a/app/src/main/java/net/alea/beaconsimulator/bluetooth/model/Settings.java b/app/src/main/java/net/alea/beaconsimulator/bluetooth/model/Settings.java
+index 8efa765..a20c802 100644
+--- a/app/src/main/java/net/alea/beaconsimulator/bluetooth/model/Settings.java
++++ b/app/src/main/java/net/alea/beaconsimulator/bluetooth/model/Settings.java
+@@ -41,7 +41,10 @@
+ 
+ package net.alea.beaconsimulator.bluetooth.model;
+ 
++import android.annotation.TargetApi;
+ import android.bluetooth.le.AdvertiseSettings;
++import android.bluetooth.le.AdvertisingSetParameters;
++import android.os.Build;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+ 
+@@ -115,6 +118,52 @@ public class Settings implements Parcelable {
+         return builder.build();
+     }
+ 
++    /** Advertising interval in milliseconds for the slow modes, or 0 for the standard Android modes. */
++    public int getCustomIntervalMs() {
++        if (advertiseMode == null) {
++            return 0;
++        }
++        switch (advertiseMode) {
++            case every2s: return 2000;
++            case every5s: return 5000;
++            case every10s: return 10000;
++            default: return 0;
++        }
++    }
++
++    /** True when this beacon must be broadcast with the AdvertisingSet API (custom slow interval). */
++    public boolean usesCustomInterval() {
++        return getCustomIntervalMs() > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O;
++    }
++
++    @TargetApi(Build.VERSION_CODES.O)
++    public AdvertisingSetParameters generateAdvertisingSetParameters() {
++        AdvertisingSetParameters.Builder builder = new AdvertisingSetParameters.Builder();
++        builder.setLegacyMode(true); // Classic beacon packets, readable by every scanner
++        builder.setConnectable(connectable);
++        builder.setScannable(connectable); // Legacy connectable advertising must be scannable
++        // Interval unit is 0.625 ms; legacy advertising allows up to 10.24 s
++        int units = (int)(getCustomIntervalMs() / 0.625);
++        units = Math.max(AdvertisingSetParameters.INTERVAL_MIN, Math.min(units, 16384));
++        builder.setInterval(units);
++        switch (powerLevel == null ? PowerLevel.medium : powerLevel) {
++            case high:
++                builder.setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH);
++                break;
++            case medium:
++                builder.setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM);
++                break;
++            case low:
++                builder.setTxPowerLevel(AdvertisingSetParameters.TX_POWER_LOW);
++                break;
++            case ultraLow:
++            default:
++                builder.setTxPowerLevel(AdvertisingSetParameters.TX_POWER_ULTRA_LOW);
++                break;
++        }
++        return builder.build();
++    }
++
+     @Override
+     public int describeContents() {
+         return 0;
+diff --git a/app/src/main/java/net/alea/beaconsimulator/component/ViewEditSettings.java b/app/src/main/java/net/alea/beaconsimulator/component/ViewEditSettings.java
+index dfdca9f..b310b58 100644
+--- a/app/src/main/java/net/alea/beaconsimulator/component/ViewEditSettings.java
++++ b/app/src/main/java/net/alea/beaconsimulator/component/ViewEditSettings.java
+@@ -116,6 +116,9 @@ public class ViewEditSettings extends FrameLayout implements BeaconModelEditor {
+         switch (position) {
+             case 0: return AdvertiseMode.lowLatency;
+             case 1: return AdvertiseMode.balanced;
++            case 3: return AdvertiseMode.every2s;
++            case 4: return AdvertiseMode.every5s;
++            case 5: return AdvertiseMode.every10s;
+             case 2:
+             default:
+                 return AdvertiseMode.lowPower;
+@@ -123,9 +126,15 @@ public class ViewEditSettings extends FrameLayout implements BeaconModelEditor {
+     }
+ 
+     private static int fromAdModeToPosition(AdvertiseMode mode) {
++        if (mode == null) {
++            return 1;
++        }
+         switch (mode) {
+             case lowLatency: return 0;
+             case balanced: return 1;
++            case every2s: return 3;
++            case every5s: return 4;
++            case every10s: return 5;
+             case lowPower:
+             default:
+                 return 2;
+diff --git a/app/src/main/res/values-fr/spinners.xml b/app/src/main/res/values-fr/spinners.xml
+index b33c3d3..3515c84 100644
+--- a/app/src/main/res/values-fr/spinners.xml
++++ b/app/src/main/res/values-fr/spinners.xml
+@@ -54,6 +54,9 @@ this program.  If not, see <http://www.gnu.org/licenses/>.
+         <item>Faible latence ~ 10 Hz</item>
+         <item>Équilibré ~ 3 Hz</item>
+         <item>Faible puissance ~ 1 Hz</item>
++        <item>Toutes les 2 s ~ 0,5 Hz (Android 8+)</item>
++        <item>Toutes les 5 s ~ 0,2 Hz (Android 8+)</item>
++        <item>Toutes les 10 s ~ 0,1 Hz (Android 8+)</item>
+     </string-array>
+ 
+ 
+diff --git a/app/src/main/res/values/spinners.xml b/app/src/main/res/values/spinners.xml
+index ea18025..6fbd886 100644
+--- a/app/src/main/res/values/spinners.xml
++++ b/app/src/main/res/values/spinners.xml
+@@ -54,6 +54,9 @@ this program.  If not, see <http://www.gnu.org/licenses/>.
+         <item>Low latency ~ 10 Hz</item>
+         <item>Balanced ~ 3 Hz</item>
+         <item>Low power ~ 1 Hz</item>
++        <item>Every 2 s ~ 0.5 Hz (Android 8+)</item>
++        <item>Every 5 s ~ 0.2 Hz (Android 8+)</item>
++        <item>Every 10 s ~ 0.1 Hz (Android 8+)</item>
+     </string-array>
+ 
+     <string-array name="rotation_exponent"  tools:ignore="MissingTranslation">
