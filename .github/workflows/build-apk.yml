@@ -33,6 +33,14 @@ jobs:
           sed -i 's/jcenter()/google()\n        mavenCentral()/g' build.gradle
           cat build.gradle
 
+      - name: Apply local patches (*.patch in repo root)
+        run: |
+          shopt -s nullglob
+          for p in *.patch; do
+            echo "Applying $p"
+            git apply --whitespace=nowarn "$p"
+          done
+
       - name: Build debug APK
         run: |
           chmod +x gradlew
